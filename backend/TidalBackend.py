@@ -10,6 +10,8 @@ import time
 import requests
 from loguru import logger
 
+from backend.OxytidePlayer import OxytidePlayer
+
 try:
     import websockets
 except ImportError:
@@ -32,7 +34,8 @@ class TidalState:
 
 class TidalBackend:
     """
-    Verwaltet die WebSocket-Verbindung zum TidaLuna-Plugin TidalAPI.
+    Verwaltet die WebSocket-Verbindung zum TidaLuna-Plugin TidalAPI
+    und folgt daneben Oxytide über MPRIS (OxytidePlayer).
     Endpoint: ws://127.0.0.1:24123/
 
     Gemeinsame Instanz für alle Actions, die über Callbacks über
@@ -51,7 +54,9 @@ class TidalBackend:
     ]
 
     def __init__(self):
-        self.state = TidalState()
+        self._tidal = TidalState()
+        self._oxytide = TidalState()
+        self.state = self._tidal
         self._callbacks: list = []
         self._callbacks_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -61,6 +66,7 @@ class TidalBackend:
 
         self._thread = threading.Thread(target=self._run_loop, daemon=True, name="TidalBackendWS")
         self._thread.start()
+        self._oxytide_player = OxytidePlayer(self._apply_oxytide)
 
     # ------------------------------------------------------------------ #
     # WebSocket-Thread                                                     #
@@ -76,7 +82,7 @@ class TidalBackend:
             try:
                 async with websockets.connect(self.WS_URL, ping_interval=20) as ws:
                     self._ws = ws
-                    self.state.connected = True
+                    self._tidal.connected = True
                     logger.info("TidalBackend: WebSocket verbunden")
                     await ws.send(json.dumps({
                         "action": "subscribe",
@@ -99,7 +105,7 @@ class TidalBackend:
                 logger.warning(f"TidalBackend: Verbindungsfehler – {exc}")
             finally:
                 self._ws = None
-                self.state.connected = False
+                self._tidal.connected = False
                 self._notify()
 
             await asyncio.sleep(self.RECONNECT_DELAY)
@@ -131,20 +137,21 @@ class TidalBackend:
         return {k: v for k, v in fields.items() if v is not None}
 
     def _apply_fields(self, f: dict):
+        state = self._tidal
         changed = False
 
         # Wiedergabestatus: f["playing"] ist ein boolean
         if "playing" in f:
             playing = bool(f["playing"])
-            if self.state.is_playing != playing:
-                self.state.is_playing = playing
+            if state.is_playing != playing:
+                state.is_playing = playing
                 changed = True
 
         # Shuffle
         if "shuffle" in f:
             shuffle = bool(f["shuffle"])
-            if self.state.shuffle != shuffle:
-                self.state.shuffle = shuffle
+            if state.shuffle != shuffle:
+                state.shuffle = shuffle
                 changed = True
 
         # Repeat-Modus: 0=off, 1=all, 2=one
@@ -153,29 +160,29 @@ class TidalBackend:
                 mode = int(f["repeatMode"])
             except (ValueError, TypeError):
                 mode = 0
-            if self.state.repeat != mode:
-                self.state.repeat = mode
+            if state.repeat != mode:
+                state.repeat = mode
                 changed = True
 
         # Track-Titel: f["track"]["title"]
         track = f.get("track") or {}
         if track.get("title"):
-            if self.state.track_title != track["title"]:
-                self.state.track_title = track["title"]
+            if state.track_title != track["title"]:
+                state.track_title = track["title"]
                 changed = True
 
         # Künstler: f["artist"]["name"]
         artist_obj = f.get("artist") or {}
         artist_name = artist_obj.get("name") or track.get("artist", {}).get("name")
-        if artist_name and self.state.track_artist != artist_name:
-            self.state.track_artist = artist_name
+        if artist_name and state.track_artist != artist_name:
+            state.track_artist = artist_name
             changed = True
 
         # Album-Titel: f["album"]["title"]
         album_obj = f.get("album") or {}
         album_title = album_obj.get("title") or track.get("album", {}).get("title")
-        if album_title and self.state.track_album != album_title:
-            self.state.track_album = album_title
+        if album_title and state.track_album != album_title:
+            state.track_album = album_title
             changed = True
 
         # Lautstärke
@@ -184,24 +191,39 @@ class TidalBackend:
                 vol = int(f["volume"])
             except (ValueError, TypeError):
                 vol = 0
-            if self.state.volume != vol:
-                self.state.volume = vol
+            if state.volume != vol:
+                state.volume = vol
                 changed = True
 
         # Cover-URL: direkt in f["coverUrl"]
         cover_url = f.get("coverUrl")
-        if cover_url and self.state.cover_url != cover_url:
-            self.state.cover_url = cover_url
+        if cover_url and state.cover_url != cover_url:
+            state.cover_url = cover_url
             changed = True
 
         # Track-URL: f["track"]["url"]
         track_url = track.get("url")
-        if track_url and self.state.track_url != track_url:
-            self.state.track_url = track_url
+        if track_url and state.track_url != track_url:
+            state.track_url = track_url
             changed = True
 
         if changed:
             self._notify()
+
+    def _apply_oxytide(self, values: dict | None):
+        new = {**vars(TidalState()), **(values or {})}
+        if vars(self._oxytide) != new:
+            vars(self._oxytide).update(new)
+            self._notify()
+
+    def _choose(self):
+        # The player that plays. If that is both or neither, the one shown so far, as long as it runs.
+        players = sorted((self._oxytide, self._tidal), key=lambda player: player is not self.state)
+        running = [player for player in players if player.connected]
+        self.state = next((player for player in running if player.is_playing), running[0] if running else self._tidal)
+
+    def _controls_oxytide(self) -> bool:
+        return self.state is self._oxytide
 
     # ------------------------------------------------------------------ #
     # Aktionen senden                                                      #
@@ -223,24 +245,45 @@ class TidalBackend:
             logger.error(f"TidalBackend: Sendefehler – {exc}")
 
     def toggle(self):
+        if self._controls_oxytide():
+            self._oxytide_player.toggle()
+            return
         self.send({"action": "toggle"})
 
     def next_track(self):
+        if self._controls_oxytide():
+            self._oxytide_player.next_track()
+            return
         self.send({"action": "next"})
 
     def previous_track(self):
+        if self._controls_oxytide():
+            self._oxytide_player.previous_track()
+            return
         self.send({"action": "previous"})
 
     def set_shuffle(self, enabled: bool):
+        if self._controls_oxytide():
+            self._oxytide_player.set_shuffle(enabled)
+            return
         self.send({"action": "setShuffleMode", "shuffle": enabled})
 
     def set_repeat(self, mode: int):
+        if self._controls_oxytide():
+            self._oxytide_player.set_repeat(mode)
+            return
         self.send({"action": "setRepeatMode", "mode": mode})
 
     def volume_up(self):
+        if self._controls_oxytide():
+            self._oxytide_player.set_volume(self.state.volume + 5)
+            return
         self._http_post("volume", {"volume": "+5"})
 
     def volume_down(self):
+        if self._controls_oxytide():
+            self._oxytide_player.set_volume(self.state.volume - 5)
+            return
         self._http_post("volume", {"volume": "-5"})
 
     def _http_post(self, endpoint: str, body: dict):
@@ -371,6 +414,7 @@ class TidalBackend:
 
     def _notify(self):
         with self._callbacks_lock:
+            self._choose()
             cbs = list(self._callbacks)
         for cb in cbs:
             try:

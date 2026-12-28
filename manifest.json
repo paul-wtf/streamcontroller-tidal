@@ -1,7 +1,7 @@
 {
     "id": "wtf_paul_TidalController",
     "name": "Tidal Controller",
-    "description": "Steuere Tidal-Musikwiedergabe über TidaLuna (WebSocket API)",
+    "description": "Steuere Tidal-Musikwiedergabe über TidaLuna (WebSocket API) oder Oxytide (MPRIS)",
     "version": "1.0.0",
     "github": "https://github.com/paul-wtf/streamcontroller-tidal",
     "thumbnail": "assets/thumbnail.svg",
